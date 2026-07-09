@@ -1,5 +1,5 @@
-streamlit>=1.30
+streamlit>=1.59
 pandas>=2.0
-plotly>=5.18
+numpy>=1.26
+plotly>=5.20
 google-genai>=1.0
-openpyxl>=3.1

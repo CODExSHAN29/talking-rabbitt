@@ -32,7 +32,20 @@ st.set_page_config(page_title="Talking Rabbitt", page_icon="🐰", layout="wide"
 # ─────────────────────────────────────────────────────────────────────────────
 @st.cache_data
 def load_sample() -> pd.DataFrame:
-    return pd.read_csv(SAMPLE_PATH, parse_dates=["date"])
+    try:
+        return pd.read_csv(SAMPLE_PATH, parse_dates=["date"])
+    except FileNotFoundError:
+        # Fall back to a small synthetic dataset so the app still boots
+        # if sample_sales.csv wasn't shipped alongside app.py.
+        import numpy as np
+
+        rng = np.random.default_rng(42)
+        dates = pd.date_range("2025-01-01", periods=180, freq="D")
+        regions = rng.choice(
+            ["North", "South", "East", "West"], size=len(dates)
+        )
+        sales = rng.integers(500, 5000, size=len(dates))
+        return pd.DataFrame({"date": dates, "region": regions, "sales": sales})
 
 
 def load_uploaded(uploaded) -> pd.DataFrame:
@@ -45,6 +58,22 @@ def load_uploaded(uploaded) -> pd.DataFrame:
         return pd.read_csv(uploaded, encoding="latin-1", low_memory=False)
 
 
+def _looks_datelike(series: pd.Series) -> bool:
+    """Heuristic guard so plain numeric IDs/codes aren't mistaken for dates.
+
+    pandas will happily parse strings like "1001" into a real date
+    ("1001-01-01"), so without this check any numeric-looking categorical
+    column (order IDs, zip codes, employee numbers, ...) gets misclassified
+    as a date column, which then corrupts the dashboard charts and the
+    hints given to Gemini.
+    """
+    sample = series.dropna().astype(str).head(50)
+    if sample.empty:
+        return False
+    has_separator = sample.str.contains(r"[^0-9]").mean() > 0.5
+    return has_separator
+
+
 def infer_columns(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
     """Return numeric, categorical, and date column names for any dataset."""
     num_cols = df.select_dtypes("number").columns.tolist()
@@ -55,6 +84,8 @@ def infer_columns(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
     for col in cat_cols:
         if col in date_cols:
             continue
+        if not _looks_datelike(df[col]):
+            continue
         parsed = pd.to_datetime(df[col], errors="coerce")
         if parsed.notna().mean() > 0.8:
             date_cols.append(col)
@@ -64,7 +95,7 @@ def infer_columns(df: pd.DataFrame) -> tuple[list[str], list[str], list[str]]:
 
 def top_n_group(df: pd.DataFrame, cat_col: str, num_col: str, n: int = 15) -> pd.DataFrame:
     """Group and keep top N categories so charts stay readable on wide datasets."""
-    grouped = df.groupby(cat_col, as_index=False)[num_col].mean()
+    grouped = df.groupby(cat_col)[num_col].mean().reset_index()
     if len(grouped) > n:
         grouped = grouped.nlargest(n, num_col)
     return grouped
@@ -133,6 +164,11 @@ def stats_summary(df: pd.DataFrame) -> str:
 
 
 def get_api_key() -> str | None:
+    # A key typed into the sidebar for this session always wins — it lets
+    # someone use the app with their own key without touching any config.
+    user_key = st.session_state.get("user_api_key")
+    if user_key:
+        return user_key
     try:
         if "GOOGLE_API_KEY" in st.secrets:
             return st.secrets["GOOGLE_API_KEY"]
@@ -159,10 +195,10 @@ GEMINI_TOOL = types.Tool(
                 "DataFrame. Example: df.groupby('region')['sales'].sum().sort_values()"
             ),
             parameters=types.Schema(
-                type="OBJECT",
+                type=types.Type.OBJECT,
                 properties={
                     "expr": types.Schema(
-                        type="STRING",
+                        type=types.Type.STRING,
                         description=(
                             "A pandas expression using `df`, e.g. "
                             "df.groupby('region')['sales'].sum()"
@@ -176,10 +212,25 @@ GEMINI_TOOL = types.Tool(
 )
 
 
+_SAFE_BUILTINS = {
+    "len": len, "sum": sum, "min": min, "max": max, "sorted": sorted,
+    "round": round, "abs": abs, "list": list, "dict": dict, "str": str,
+    "int": int, "float": float, "bool": bool, "range": range,
+}
+
+
 def run_pandas(expr: str, df: pd.DataFrame):
-    """Execute a pandas expression safely-ish for a demo. Returns (text, result_obj)."""
+    """Execute a pandas expression against `df`. Returns (text, result_obj).
+
+    Note: this still runs an LLM-authored expression via eval(), so it is
+    only appropriate for a demo/trusted context. Builtins are restricted to
+    a safe subset (no __import__, open, exec, etc.) to reduce the blast
+    radius of unexpected or adversarial expressions.
+    """
     try:
-        result = eval(expr, {"df": df, "pd": pd})  # demo shortcut; sandbox in prod
+        result = eval(
+            expr, {"__builtins__": _SAFE_BUILTINS, "df": df, "pd": pd}
+        )
         if isinstance(result, (pd.DataFrame, pd.Series)):
             text = result.head(20).to_string()
         else:
@@ -229,13 +280,20 @@ def chat(user_text: str, df: pd.DataFrame, client: genai.Client):
         max_output_tokens=1024,
     )
 
-    while True:
+    MAX_TOOL_ROUNDS = 6
+    for _ in range(MAX_TOOL_ROUNDS):
         resp = client.models.generate_content(
             model=MODEL,
             contents=st.session_state.messages,
             config=config,
         )
-        parts = resp.candidates[0].content.parts
+        if not resp.candidates or not resp.candidates[0].content:
+            return (
+                "Sorry, I didn't get a usable response from the model. "
+                "Please try rephrasing your question.",
+                last_result,
+            )
+        parts = resp.candidates[0].content.parts or []
         st.session_state.messages.append(types.Content(role="model", parts=parts))
 
         function_calls = [p.function_call for p in parts if p.function_call]
@@ -243,7 +301,15 @@ def chat(user_text: str, df: pd.DataFrame, client: genai.Client):
             response_parts = []
             for fc in function_calls:
                 if fc.name == "run_pandas":
-                    expr = fc.args["expr"]
+                    expr = (fc.args or {}).get("expr")
+                    if not expr:
+                        response_parts.append(
+                            types.Part.from_function_response(
+                                name=fc.name,
+                                response={"result": "ERROR: no expression provided"},
+                            )
+                        )
+                        continue
                     text, obj = run_pandas(expr, df)
                     if obj is not None:
                         last_result = obj
@@ -261,8 +327,15 @@ def chat(user_text: str, df: pd.DataFrame, client: genai.Client):
         answer = "".join(p.text for p in parts if p.text)
         return answer, last_result
 
+    return (
+        "I dug into the data a few times but couldn't settle on a final "
+        "answer — could you narrow down the question?",
+        last_result,
+    )
 
-def chart_from_result(obj) -> "plotly.graph_objs.Figure | None":
+
+def chart_from_result(obj):
+    # Returns a plotly Figure, or None if no sensible chart can be made.
     """Best-effort auto-chart of a pandas result."""
     try:
         if isinstance(obj, pd.Series) and len(obj) > 1:
@@ -282,6 +355,27 @@ def chart_from_result(obj) -> "plotly.graph_objs.Figure | None":
 # ─────────────────────────────────────────────────────────────────────────────
 st.sidebar.title("🐰 Talking Rabbitt")
 st.sidebar.caption("AI-Powered Business Intelligence")
+
+with st.sidebar.expander("🔑 Use your own Gemini API key", expanded=False):
+    st.caption(
+        "Optional. Overrides any server-configured key, for this browser "
+        "session only — it's never written to disk, logged, or shown "
+        "back to you."
+    )
+    entered_key = st.text_input(
+        "Gemini API key",
+        type="password",
+        placeholder="AIza...",
+        label_visibility="collapsed",
+        key="user_api_key_input",
+    )
+    st.session_state.user_api_key = entered_key.strip() if entered_key else None
+    if st.session_state.user_api_key:
+        st.success("Using your key for this session.")
+        if st.button("Clear key", key="clear_user_api_key"):
+            st.session_state.user_api_key = None
+            st.session_state.pop("user_api_key_input", None)
+            st.rerun()
 
 uploaded = st.sidebar.file_uploader("Upload CSV / Excel", type=["csv", "xlsx"])
 source_key = data_source_key(uploaded)
@@ -310,7 +404,9 @@ num_cols, cat_cols, date_cols = infer_columns(df)
 
 client = get_client()
 if client is None:
-    st.sidebar.error("Set GOOGLE_API_KEY to enable the chatbot")
+    st.sidebar.error(
+        "Add your own Gemini API key above, or set GOOGLE_API_KEY, to enable the chatbot"
+    )
 
 st.sidebar.caption(f"{len(df):,} rows · {len(df.columns)} columns")
 
@@ -402,22 +498,23 @@ with st.expander("📊 Dashboard", expanded=True):
 # MVP 5 — Recommendations
 # ─────────────────────────────────────────────────────────────────────────────
 if st.button("💡 Analyze My Business", disabled=client is None):
-    with st.spinner("Thinking strategically..."):
-        summary = stats_summary(df)
-        breakdown = ""
-        if metric_cat and metric_num:
-            breakdown = df.groupby(metric_cat)[metric_num].agg(["mean", "sum"]).to_string()
-        msg = client.models.generate_content(
-            model=MODEL,
-            contents=(
-                "You are a business strategist. Based on these stats from the user's "
-                "uploaded dataset, give exactly 3 concrete, specific recommendations "
-                "as bullet points. Use the actual column names from the data.\n\n"
-                f"Summary:\n{summary}\n\nBreakdown:\n{breakdown}"
-            ),
-            config=types.GenerateContentConfig(max_output_tokens=600),
-        )
-        st.info(msg.text)
+    if client is not None:
+        with st.spinner("Thinking strategically..."):
+            summary = stats_summary(df)
+            breakdown = ""
+            if metric_cat and metric_num:
+                breakdown = df.groupby(metric_cat)[metric_num].agg(["mean", "sum"]).to_string()
+            msg = client.models.generate_content(
+                model=MODEL,
+                contents=(
+                    "You are a business strategist. Based on these stats from the user's "
+                    "uploaded dataset, give exactly 3 concrete, specific recommendations "
+                    "as bullet points. Use the actual column names from the data.\n\n"
+                    f"Summary:\n{summary}\n\nBreakdown:\n{breakdown}"
+                ),
+                config=types.GenerateContentConfig(max_output_tokens=600),
+            )
+            st.info(msg.text)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Conversational chatbot
